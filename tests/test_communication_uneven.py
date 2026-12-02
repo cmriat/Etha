@@ -9,6 +9,7 @@ import pytest
 import torch.distributed as dist
 from torch.distributed._tensor import Shard, Replicate, DeviceMesh, distribute_tensor
 
+import etha.tensor_bus.agent as agent_module
 from etha.comm import bucket_comm, get_m2m_map, m2m_to_chunks, chunk_to_bucket_ops
 from etha.comm.ir import Route, M2MMap, Endpoint, Transport
 from etha.comm.utils import chunk_edges
@@ -86,3 +87,6 @@ def test_crossing_boundaries_refuse_to_slice():
     )
     with pytest.raises(ValueError, match="crossing boundaries"):
         m2m_to_chunks(m2m, rank=0, source_tensor=torch.zeros(3, 4), global_shape=(10, 4))
+    # At the agent it is a rejected registration, which the agent survives, not a crash.
+    with pytest.raises(agent_module._InvalidRegistrationError, match="crossing boundaries"):
+        agent_module._chunks(m2m, rank=0, source_tensor=torch.zeros(3, 4), global_shape=(10, 4))

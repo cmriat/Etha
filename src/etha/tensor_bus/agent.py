@@ -113,6 +113,18 @@ def _chunk_global_shape(
     return None
 
 
+def _chunks(m2m, **kwargs) -> list[Chunk]:
+    """``m2m_to_chunks``, reporting a split it cannot slice as a rejected registration.
+
+    Both sides decide from the same exchanged facts, so they reject together; a
+    plain ``ValueError`` would instead stop the agent and every other batch on it.
+    """
+    try:
+        return m2m_to_chunks(m2m, **kwargs)
+    except ValueError as e:
+        raise _InvalidRegistrationError(str(e)) from e
+
+
 def _create_partial_groups(
     mesh_tensor: torch.Tensor,
     partial_reductions: list[tuple[int, str]],
@@ -1312,7 +1324,6 @@ class TensorBusAgent:
             bucket_size=bucket_size,
             generation=self._next_batch_generation(batch_id),
         )
-        self.batches[batch_id] = batch_state
 
         # The gathered membership signature above validates that every pair
         # spans the same two sides before any batch state or process group is created.
@@ -1411,7 +1422,7 @@ class TensorBusAgent:
                         )
 
                     if pair_state.m2m_send is not None:
-                        send_chunks = m2m_to_chunks(
+                        send_chunks = _chunks(
                             pair_state.m2m_send,
                             rank=self.rank,
                             source_tensor=tensor,
@@ -1423,7 +1434,7 @@ class TensorBusAgent:
                         pair_send_chunks.extend(send_chunks)
 
                     if pair_state.m2m_recv is not None:
-                        recv_chunks = m2m_to_chunks(
+                        recv_chunks = _chunks(
                             pair_state.m2m_recv,
                             rank=self.rank,
                             source_tensor=None,
@@ -1454,6 +1465,8 @@ class TensorBusAgent:
             f"Agent {self.rank}: Batch {batch_id}: Registration complete - "
             f"{len(tensors)} tensors across {len(grouped)} pairs"
         )
+        # Published only once built: a rejected registration leaves no half-built batch behind.
+        self.batches[batch_id] = batch_state
         if msg.semaphore_name:
             self._write_command_result(msg.semaphore_name, batch_state.generation)
         return True
@@ -1625,7 +1638,7 @@ class TensorBusAgent:
                         *role_shapes[dst_role][i],
                     )
                     chunks.extend(
-                        m2m_to_chunks(
+                        _chunks(
                             m2m,
                             rank=self.rank,
                             source_tensor=src_tensors[i],
