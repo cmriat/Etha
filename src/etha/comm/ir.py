@@ -40,12 +40,21 @@ class M2MMap(msgspec.Struct):
     ``source_num_slicers``/``target_num_slicers`` describe how each side
     partitions the tensor; ``source_partial_reductions`` lists
     ``(mesh_dim, reduce_op)`` per source Partial dim (empty when none).
+
+    ``source_shards``/``target_shards`` count the parts each side cuts every tensor
+    dim into, and ``*_shard_index`` give each rank's part along every dim. They place
+    the ``torch.chunk`` boundaries of a dim the parts do not divide evenly, and are
+    ``None`` when a side's split is not a plain ``Shard`` per tensor dim.
     """
 
     routes: list[Route] | None = None
     source_num_slicers: list[int] | None = None
     target_num_slicers: list[int] | None = None
     source_partial_reductions: list[tuple[int, str]] = []
+    source_shards: list[int] | None = None
+    target_shards: list[int] | None = None
+    source_shard_index: dict[int, tuple[int, ...]] | None = None
+    target_shard_index: dict[int, tuple[int, ...]] | None = None
 
 
 _REDUCE_OP_MAP = {

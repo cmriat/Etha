@@ -60,6 +60,28 @@ def get_shard_shape(device_mesh: tuple[int, ...], placements: tuple[Placement, .
     return shard_shape
 
 
+def get_shard_index(
+    device_mesh: DeviceMesh, placements: tuple[Placement, ...], tensor_ndim: int
+) -> dict[int, tuple[int, ...]] | None:
+    """Each mesh rank's part index along every tensor dim, or None for a split that is not plain ``Shard``.
+
+    Only one mesh dim may cut a tensor dim: ``torch.chunk`` boundaries of nested or strided
+    splits are not a single chunking of the dim.
+    """
+    sharded = [p.dim for p in placements if isinstance(p, Shard)]
+    if any(type(p) is not Shard for p in placements if isinstance(p, Shard)) or len(sharded) != len(set(sharded)):
+        return None
+    mesh = device_mesh.mesh
+    index: dict[int, tuple[int, ...]] = {}
+    for coord in itertools.product(*(range(size) for size in mesh.shape)):
+        part = [0] * tensor_ndim
+        for mesh_dim, placement in enumerate(placements):
+            if isinstance(placement, Shard):
+                part[placement.dim] = coord[mesh_dim]
+        index[int(mesh[coord])] = tuple(part)
+    return index
+
+
 def _expand_partial_shadows(
     m2m_map: dict[int, dict[tuple, list[tuple[int, tuple]]]],
     source_mesh: DeviceMesh,
@@ -266,4 +288,8 @@ def get_m2m_map(
         source_num_slicers=source_num_slicers,
         target_num_slicers=target_num_slicers,
         source_partial_reductions=source_partial_reductions,
+        source_shards=source_shard_shape,
+        target_shards=target_shard_shape,
+        source_shard_index=get_shard_index(source_mesh, effective_source_placements, tensor_ndim),
+        target_shard_index=get_shard_index(target_mesh, target_placements, tensor_ndim),
     )

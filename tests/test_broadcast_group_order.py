@@ -3,6 +3,7 @@
 import os
 import time
 import socket
+import itertools
 from types import MethodType, SimpleNamespace
 from unittest.mock import patch
 
@@ -67,7 +68,10 @@ def test_prewarm_groups_are_globally_sorted_and_cached(monkeypatch):
 
 
 def test_agent_validates_layout_and_prewarms_before_chunks(monkeypatch):
-    maps = {name: (object(), object()) for name in ("pair_a", "pair_b")}
+    # Distinct M2MMaps, not bare objects: registration reads their shard fields. Telling
+    # them apart by value keeps the order assertion below meaningful.
+    counter = itertools.count()
+    maps = {name: tuple(M2MMap(source_num_slicers=[next(counter)]) for _ in range(2)) for name in ("pair_a", "pair_b")}
     group = object()
     agent = SimpleNamespace(
         rank=0,
@@ -95,7 +99,7 @@ def test_agent_validates_layout_and_prewarms_before_chunks(monkeypatch):
         layouts[:] = [layout] * agent.world_size
 
     def receive_dtype(values, *_args, **_kwargs):
-        values[0] = torch.float32
+        values[0] = (torch.float32, (1,), False)
 
     monkeypatch.setattr(agent_module.dist, "all_gather_object", gather_same)
     monkeypatch.setattr(

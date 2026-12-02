@@ -59,6 +59,60 @@ class _InvalidRegistrationError(ValueError):
     """Registration rejection that is safe to report without stopping the agent."""
 
 
+def _side_global_shapes(
+    tensors: list[torch.Tensor],
+    group: dist.ProcessGroup,
+    shards: list[int] | None,
+    shard_index: dict[int, tuple[int, ...]] | None,
+) -> list[tuple[int, ...]]:
+    """Each tensor's logical shape on one side, summing a cut dim's parts across the side's ranks.
+
+    A dim split evenly is ``local * parts`` on every rank, but FSDP gives an uneven one
+    ``torch.chunk`` parts (3 rows on 4 ranks: 1, 1, 1, 0), whose total no single rank holds.
+    """
+    shapes = [tuple(t.shape) for t in tensors]
+    gathered: list = [None] * dist.get_world_size(group)
+    dist.all_gather_object(gathered, shapes, group=group)
+    ranks = [dist.get_global_rank(group, i) for i in range(len(gathered))]
+    result = []
+    for i, shape in enumerate(shapes):
+        dims = list(shape)
+        for dim in range(min(len(dims), len(shards or []))):
+            if shards[dim] == 1:
+                continue
+            if shard_index is None:
+                dims[dim] = shape[dim] * shards[dim]
+                continue
+            parts = {
+                shard_index[rank][dim]: rank_shapes[i][dim] for rank, rank_shapes in zip(ranks, gathered, strict=True)
+            }
+            dims[dim] = sum(parts.values())
+        result.append(tuple(dims))
+    return result
+
+
+def _is_uneven(shape: tuple[int, ...], shards: list[int] | None) -> bool:
+    return any(shards[dim] > 1 and shape[dim] % shards[dim] for dim in range(min(len(shape), len(shards or []))))
+
+
+def _chunk_global_shape(
+    where: str, shape: tuple[int, ...], uneven: bool, other_shape: tuple[int, ...], other_uneven: bool
+) -> tuple[int, ...] | None:
+    """The logical shape both sides cut a tensor from, or None to keep the even-split slicing.
+
+    Both sides decide from the same exchanged facts, so they raise together instead of one
+    side waiting on a transfer the other never posts.
+    """
+    if shape == other_shape:
+        return shape
+    if uneven or other_uneven:
+        raise _InvalidRegistrationError(
+            f"{where}: the two sides disagree on the logical shape ({shape} vs {other_shape}) "
+            "of a tensor one of them splits unevenly"
+        )
+    return None
+
+
 def _create_partial_groups(
     mesh_tensor: torch.Tensor,
     partial_reductions: list[tuple[int, str]],
@@ -1296,14 +1350,28 @@ class TensorBusAgent:
             pair_send_chunks: list[Chunk] = []
             pair_recv_chunks: list[Chunk] = []
 
-            for i, tensor_payload in enumerate(tensor_payloads):
-                tensor = ForkingPickler.loads(tensor_payload)
-                batch_state.pair_tensors[pair_name].append(tensor)
+            tensors = [ForkingPickler.loads(payload) for payload in tensor_payloads]
+            # This side's logical shapes: an uneven split places its torch.chunk boundaries from them.
+            if pair_state.m2m_send is not None:
+                local_shards, local_index = pair_state.m2m_send.source_shards, pair_state.m2m_send.source_shard_index
+            elif pair_state.m2m_recv is not None:
+                local_shards, local_index = pair_state.m2m_recv.target_shards, pair_state.m2m_recv.target_shard_index
+            else:
+                local_shards = local_index = None
+            global_shapes = (
+                _side_global_shapes(tensors, pair_state.local_group, local_shards, local_index)
+                if local_shards is not None
+                else [tuple(t.shape) for t in tensors]
+            )
 
-                # Exchange dtype information between rank0s
+            for i, tensor in enumerate(tensors):
+                batch_state.pair_tensors[pair_name].append(tensor)
+                uneven = _is_uneven(global_shapes[i], local_shards)
+
+                # Exchange dtype and logical shape between rank0s
                 my_rank0 = pair_state.local_ranks[0]
                 target_rank0 = pair_state.remote_ranks[0]
-                my_dtype_list = [tensor.dtype]
+                my_dtype_list = [(tensor.dtype, global_shapes[i], uneven)]
                 target_dtype_list = [None]
 
                 if self.rank == my_rank0:
@@ -1315,7 +1383,14 @@ class TensorBusAgent:
                         dist.send_object_list(my_dtype_list, dst=target_rank0)
 
                 dist.broadcast_object_list(target_dtype_list, src=my_rank0, group=pair_state.local_group)
-                target_dtype = target_dtype_list[0]
+                target_dtype, target_shape, target_uneven = target_dtype_list[0]
+                global_shape = _chunk_global_shape(
+                    f"Batch {batch_id}: pair '{pair_name}' tensor {i}",
+                    global_shapes[i],
+                    uneven,
+                    target_shape,
+                    target_uneven,
+                )
                 batch_state.pair_target_dtypes[pair_name].append(target_dtype)
                 logger.debug(f"Agent {self.rank}: Batch {batch_id}: tensor {i} target dtype {target_dtype}")
 
@@ -1343,6 +1418,7 @@ class TensorBusAgent:
                             target_tensor=None,
                             transfer_dtype=transfer_dtype,
                             source_partial_groups=pair_state.source_partial_groups,
+                            global_shape=global_shape,
                         )
                         pair_send_chunks.extend(send_chunks)
 
@@ -1353,6 +1429,7 @@ class TensorBusAgent:
                             source_tensor=None,
                             target_tensor=tensor,
                             transfer_dtype=transfer_dtype,
+                            global_shape=global_shape,
                         )
                         pair_recv_chunks.extend(recv_chunks)
 
@@ -1458,6 +1535,27 @@ class TensorBusAgent:
         batch.pending_register_semaphores.clear()
         self.batches.pop(batch.batch_id, None)
 
+    def _dual_role_shapes(
+        self, batch_state: BatchState, pair_name: str, pair: PairState
+    ) -> dict[str, list[tuple[tuple[int, ...], bool]]]:
+        """Per role, each tensor's ``(logical shape, split unevenly)``; a collective over each role's group."""
+        maps = pair.m2m_by_source_role
+        shapes = {}
+        for role in sorted(maps):
+            if maps[role] is not None:
+                shards, index = maps[role].source_shards, maps[role].source_shard_index
+            else:
+                other = next(m for name, m in maps.items() if name != role and m is not None)
+                shards, index = other.target_shards, other.target_shard_index
+            tensors = batch_state.pair_role_tensors[(pair_name, role)]
+            role_shapes = (
+                _side_global_shapes(tensors, pair.role_groups[role], shards, index)
+                if shards is not None
+                else [tuple(t.shape) for t in tensors]
+            )
+            shapes[role] = [(shape, _is_uneven(shape, shards)) for shape in role_shapes]
+        return shapes
+
     def _generate_dual_buckets(self, batch_state: BatchState):
         """Generate per-direction buckets for a fully-registered dual batch.
 
@@ -1487,6 +1585,7 @@ class TensorBusAgent:
         chunks_by_direction: dict[tuple[str, str], list[Chunk]] = {}
         for pair_name in sorted(batch_state.pair_names):
             pair = self.pairs[pair_name]
+            role_shapes = self._dual_role_shapes(batch_state, pair_name, pair)
             for src_role in sorted(pair.m2m_by_source_role):
                 dst_roles = [name for name in pair.m2m_by_source_role if name != src_role]
                 if not dst_roles:
@@ -1520,6 +1619,11 @@ class TensorBusAgent:
                         transfer_dtype = src_dtypes[i]
                     else:
                         transfer_dtype = dst_dtypes[i]
+                    global_shape = _chunk_global_shape(
+                        f"Batch {batch_id}: pair '{pair_name}' tensor {i}",
+                        *role_shapes[src_role][i],
+                        *role_shapes[dst_role][i],
+                    )
                     chunks.extend(
                         m2m_to_chunks(
                             m2m,
@@ -1528,6 +1632,7 @@ class TensorBusAgent:
                             target_tensor=dst_tensors[i],
                             transfer_dtype=transfer_dtype,
                             source_partial_groups=partials,
+                            global_shape=global_shape,
                         )
                     )
                 logger.info(
