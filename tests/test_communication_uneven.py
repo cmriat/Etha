@@ -90,3 +90,24 @@ def test_crossing_boundaries_refuse_to_slice():
     # At the agent it is a rejected registration, which the agent survives, not a crash.
     with pytest.raises(agent_module._InvalidRegistrationError, match="crossing boundaries"):
         agent_module._chunks(m2m, rank=0, source_tensor=torch.zeros(3, 4), global_shape=(10, 4))
+
+
+def _global_shapes(rank, world):
+    dist.init_process_group("gloo", rank=rank, world_size=world)
+    local = [torch.zeros(1 if rank < 3 else 0, 8)]  # 3 rows on 4 ranks
+    by_index = agent_module._side_global_shapes(local, dist.group.WORLD, [4], {r: (r,) for r in range(4)})
+    without_index = agent_module._side_global_shapes(local, dist.group.WORLD, [4], None)
+    assert by_index == [(3, 8)], by_index
+    # A nested or strided split has no part index: unequal local sizes must not be read as even.
+    assert without_index == [None], without_index
+    dist.destroy_process_group()
+
+
+def test_uneven_split_without_part_index_is_refused_not_guessed():
+    os.environ["MASTER_ADDR"] = "localhost"
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("", 0))
+        os.environ["MASTER_PORT"] = str(s.getsockname()[1])
+    torch.multiprocessing.spawn(_global_shapes, args=(4,), nprocs=4, join=True)
+    with pytest.raises(agent_module._InvalidRegistrationError, match="nested or strided"):
+        agent_module._chunk_global_shape("t", None, True, (3, 8), False)

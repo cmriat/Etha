@@ -69,6 +69,9 @@ def _side_global_shapes(
 
     A dim split evenly is ``local * parts`` on every rank, but FSDP gives an uneven one
     ``torch.chunk`` parts (3 rows on 4 ranks: 1, 1, 1, 0), whose total no single rank holds.
+    A nested or strided split has no part index to sum by; if its local sizes differ the
+    shape is None, which ``_chunk_global_shape`` rejects on both sides once they have exchanged
+    it -- raising here alone would leave the other side waiting in the exchange.
     """
     shapes = [tuple(t.shape) for t in tensors]
     gathered: list = [None] * dist.get_world_size(group)
@@ -81,17 +84,22 @@ def _side_global_shapes(
             if shards[dim] == 1:
                 continue
             if shard_index is None:
+                if len({rank_shapes[i][dim] for rank_shapes in gathered}) > 1:
+                    dims = None
+                    break
                 dims[dim] = shape[dim] * shards[dim]
                 continue
             parts = {
                 shard_index[rank][dim]: rank_shapes[i][dim] for rank, rank_shapes in zip(ranks, gathered, strict=True)
             }
             dims[dim] = sum(parts.values())
-        result.append(tuple(dims))
+        result.append(None if dims is None else tuple(dims))
     return result
 
 
-def _is_uneven(shape: tuple[int, ...], shards: list[int] | None) -> bool:
+def _is_uneven(shape: tuple[int, ...] | None, shards: list[int] | None) -> bool:
+    if shape is None:
+        return True
     return any(shards[dim] > 1 and shape[dim] % shards[dim] for dim in range(min(len(shape), len(shards or []))))
 
 
@@ -103,6 +111,11 @@ def _chunk_global_shape(
     Both sides decide from the same exchanged facts, so they raise together instead of one
     side waiting on a transfer the other never posts.
     """
+    if shape is None or other_shape is None:
+        raise _InvalidRegistrationError(
+            f"{where}: a nested or strided placement splits this tensor unevenly; there are no "
+            "torch.chunk boundaries to slice it at"
+        )
     if shape == other_shape:
         return shape
     if uneven or other_uneven:
