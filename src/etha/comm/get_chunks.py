@@ -1,5 +1,6 @@
 """Build chunk descriptors from routes."""
 
+import math
 from collections.abc import Iterable
 
 import torch
@@ -8,7 +9,7 @@ import torch.distributed as dist
 from etha.pg_utils import get_or_create_process_group
 
 from .ir import Chunk, M2MMap, Transport
-from .utils import get_slicer_tuples, get_slice_from_multi_index
+from .utils import chunk_edges, get_slicer_tuples, get_slice_from_multi_index
 
 
 def _broadcast_group_ranks(m2m: M2MMap) -> set[tuple[int, ...]]:
@@ -47,14 +48,45 @@ def prewarm_broadcast_groups(m2m_maps: Iterable[M2MMap | None]) -> None:
         get_or_create_process_group(list(group_ranks))
 
 
-def calculate_chunk_shape(
-    num_slicers: list[int],
-    tensor_shape: tuple[int, ...] | None,
-) -> tuple[int, ...]:
-    if tensor_shape is None:
-        return ()
-    chunk_shape = tuple(tensor_shape[dim] // num_slicers[dim] for dim in range(len(tensor_shape)))
-    return chunk_shape
+def _slice_shape(slices: tuple[slice, ...]) -> tuple[int, ...]:
+    return tuple(s.stop - s.start for s in slices)
+
+
+def _local_edges(
+    m2m: M2MMap, side: str, rank: int, local_shape: tuple[int, ...], global_shape: tuple[int, ...] | None
+) -> list[list[int] | None] | None:
+    """Per dim, this rank's local cell edges where ``global_shape`` is cut unevenly; None where it is even.
+
+    FSDP splits a dim its rank count does not divide like ``torch.chunk`` (3 rows on 4
+    ranks: 1, 1, 1, 0). Equal slices of each local tensor would then misplace every cell;
+    ``chunk_edges`` gives both sides the same global edges, so each cell keeps its rows.
+    """
+    if global_shape is None or m2m.source_shards is None or m2m.target_shards is None:
+        return None
+    parts, other = (
+        (m2m.source_shards, m2m.target_shards) if side == "source" else (m2m.target_shards, m2m.source_shards)
+    )
+    index = m2m.source_shard_index if side == "source" else m2m.target_shard_index
+    if index is not None and rank not in index:
+        return None  # not on this side: no route reads its tensor
+    edges: list[list[int] | None] = []
+    for dim, size in enumerate(global_shape):
+        n = parts[dim] if dim < len(parts) else 1
+        o = other[dim] if dim < len(other) else 1
+        per = math.lcm(n, o) // n
+        if size % (n * per) == 0:
+            edges.append(None)
+            continue
+        if index is None:
+            raise ValueError(f"dim {dim} of size {size} is cut unevenly by a nested or strided split")
+        part = index[rank][dim] if dim < len(index[rank]) else 0
+        cells = chunk_edges(size, n, o)[part * per : (part + 1) * per + 1]
+        if cells[-1] - cells[0] != local_shape[dim]:
+            raise ValueError(
+                f"local size {local_shape[dim]} along dim {dim} is not part {part} of {n} torch.chunk parts of {size}"
+            )
+        edges.append([edge - cells[0] for edge in cells])
+    return edges
 
 
 def m2m_to_chunks(
@@ -64,8 +96,14 @@ def m2m_to_chunks(
     target_tensor: torch.Tensor | None = None,
     transfer_dtype: torch.dtype | None = None,
     source_partial_groups: list[tuple[dist.ProcessGroup, str]] | None = None,
+    global_shape: tuple[int, ...] | None = None,
 ) -> list[Chunk]:
-    """Materialize an ``M2MMap`` (topology) onto local tensors into chunks."""
+    """Materialize an ``M2MMap`` (topology) onto local tensors into chunks.
+
+    ``global_shape`` is the logical tensor's shape. Pass it when a side cuts a dim
+    unevenly; without it every dim is assumed to split into equal parts.
+    Cells left empty by an uneven split produce no chunk on any rank.
+    """
     routes = m2m.routes
     if not routes:
         return []
@@ -77,12 +115,20 @@ def m2m_to_chunks(
     source_num_slicers_extended = None
     if source_tensor_shape is not None:
         source_num_slicers_extended = (source_num_slicers + [1] * len(source_tensor_shape))[: len(source_tensor_shape)]
-        source_slicer_tuples = get_slicer_tuples(source_tensor_shape, source_num_slicers_extended)
+        source_slicer_tuples = get_slicer_tuples(
+            source_tensor_shape,
+            source_num_slicers_extended,
+            _local_edges(m2m, "source", rank, source_tensor_shape, global_shape),
+        )
     target_slicer_tuples = None
     target_num_slicers_extended = None
     if target_tensor_shape is not None:
         target_num_slicers_extended = (target_num_slicers + [1] * len(target_tensor_shape))[: len(target_tensor_shape)]
-        target_slicer_tuples = get_slicer_tuples(target_tensor_shape, target_num_slicers_extended)
+        target_slicer_tuples = get_slicer_tuples(
+            target_tensor_shape,
+            target_num_slicers_extended,
+            _local_edges(m2m, "target", rank, target_tensor_shape, global_shape),
+        )
     for group_ranks in sorted(_broadcast_group_ranks(m2m)):
         get_or_create_process_group(list(group_ranks))
 
@@ -98,6 +144,9 @@ def m2m_to_chunks(
                 src_slice_tuples = get_slice_from_multi_index(
                     src_idx, source_num_slicers_extended, source_slicer_tuples
                 )
+                if 0 in _slice_shape(src_slice_tuples):
+                    # An empty cell of an uneven split: every rank on this route sees it empty.
+                    continue
 
             # Colocated refinement: a P2P route whose only destination is this
             # rank itself needs no wire op — the LOCAL chunk emitted below covers
@@ -106,7 +155,7 @@ def m2m_to_chunks(
             if source_tensor is not None and not (self_p2p and target_tensor is not None):
                 chunks.append(
                     Chunk(
-                        chunk_shape=calculate_chunk_shape(source_num_slicers_extended, source_tensor_shape),
+                        chunk_shape=_slice_shape(src_slice_tuples),
                         transport=transport,
                         is_source=True,
                         is_target=False,
@@ -130,6 +179,8 @@ def m2m_to_chunks(
                 dst_slice_tuples = get_slice_from_multi_index(
                     dst_idx, target_num_slicers_extended, target_slicer_tuples
                 )
+                if 0 in _slice_shape(dst_slice_tuples):
+                    continue
             if src_rank == rank and source_tensor is not None and target_tensor is not None:
                 if source_partial_groups and not self_p2p:
                     # Write the local target from the broadcast's reduced buffer.
@@ -148,7 +199,7 @@ def m2m_to_chunks(
                 # src_tensor=None and reads/writes ``tensor``.
                 chunks.append(
                     Chunk(
-                        chunk_shape=calculate_chunk_shape(target_num_slicers_extended, target_tensor_shape),
+                        chunk_shape=_slice_shape(dst_slice_tuples),
                         transport=Transport.LOCAL,
                         is_source=True,
                         is_target=True,
@@ -167,7 +218,7 @@ def m2m_to_chunks(
             elif target_tensor is not None:
                 chunks.append(
                     Chunk(
-                        chunk_shape=calculate_chunk_shape(target_num_slicers_extended, target_tensor_shape),
+                        chunk_shape=_slice_shape(dst_slice_tuples),
                         transport=transport,
                         is_source=False,
                         is_target=True,
