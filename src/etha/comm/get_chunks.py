@@ -67,8 +67,8 @@ def _local_edges(
         (m2m.source_shards, m2m.target_shards) if side == "source" else (m2m.target_shards, m2m.source_shards)
     )
     index = m2m.source_shard_index if side == "source" else m2m.target_shard_index
-    if index is not None and rank not in index:
-        return None  # not on this side: no route reads its tensor
+    if (index is not None and rank not in index) or len(local_shape) != len(global_shape):
+        return None  # not on this side (its placeholder has no part's dims): no route reads its tensor
     edges: list[list[int] | None] = []
     for dim, size in enumerate(global_shape):
         n = parts[dim] if dim < len(parts) else 1
@@ -77,9 +77,12 @@ def _local_edges(
         if size % (n * per) == 0:
             edges.append(None)
             continue
-        if index is None:
+        if n == 1:
+            part = 0  # this side does not cut the dim; only the other side's boundaries make it uneven
+        elif index is None:
             raise ValueError(f"dim {dim} of size {size} is cut unevenly by a nested or strided split")
-        part = index[rank][dim] if dim < len(index[rank]) else 0
+        else:
+            part = index[rank][dim] if dim < len(index[rank]) else 0
         cells = chunk_edges(size, n, o)[part * per : (part + 1) * per + 1]
         if cells[-1] - cells[0] != local_shape[dim]:
             raise ValueError(

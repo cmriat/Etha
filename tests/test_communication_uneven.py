@@ -19,7 +19,7 @@ from etha.comm.utils import chunk_edges
 SHAPES = [(3, 8), (1, 8), (5, 4), (8, 2)]
 
 
-def _transfer(rank, world, source_shape, source_specs, target_shape, target_specs):
+def _transfer(rank, world, source_shape, source_specs, target_shape, target_specs, shapes=SHAPES):
     dist.init_process_group("gloo", rank=rank, world_size=world)
     n_source = math.prod(source_shape)
     source_mesh = DeviceMesh("cpu", torch.arange(n_source).view(source_shape))
@@ -32,7 +32,7 @@ def _transfer(rank, world, source_shape, source_specs, target_shape, target_spec
         group=dist.group.WORLD,
     )
     chunks, received, expected = [], [], []
-    for i, shape in enumerate(SHAPES):
+    for i, shape in enumerate(shapes):
         full = torch.arange(math.prod(shape), dtype=torch.float32).view(shape) + 100 * i
         source = distribute_tensor(full, source_mesh, source_specs).to_local()
         target = distribute_tensor(torch.full(shape, -1.0), target_mesh, target_specs).to_local()
@@ -41,7 +41,7 @@ def _transfer(rank, world, source_shape, source_specs, target_shape, target_spec
         chunks += m2m_to_chunks(m2m, rank=rank, source_tensor=source, target_tensor=target, global_shape=shape)
     bucket_comm(buckets=chunk_to_bucket_ops(chunks=chunks, bucket_size=64))
     if rank >= n_source:
-        for shape, got, want in zip(SHAPES, received, expected, strict=True):
+        for shape, got, want in zip(shapes, received, expected, strict=True):
             assert torch.equal(got, want), f"{shape}: got {got.tolist()}, want {want.tolist()}"
     dist.destroy_process_group()
 
@@ -57,13 +57,15 @@ def _transfer(rank, world, source_shape, source_specs, target_shape, target_spec
 )
 def test_uneven_split_transfers_every_row(source_shape, source_specs, target_shape, target_specs):
     world = math.prod(source_shape) + math.prod(target_shape)
+    _spawn(_transfer, world, source_shape, source_specs, target_shape, target_specs)
+
+
+def _spawn(fn, world, *args):
     os.environ["MASTER_ADDR"] = "localhost"
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         s.bind(("", 0))
         os.environ["MASTER_PORT"] = str(s.getsockname()[1])
-    torch.multiprocessing.spawn(
-        _transfer, args=(world, source_shape, source_specs, target_shape, target_specs), nprocs=world, join=True
-    )
+    torch.multiprocessing.spawn(fn, args=(world, *args), nprocs=world, join=True)
 
 
 def test_chunk_edges():
@@ -87,9 +89,10 @@ def test_crossing_boundaries_refuse_to_slice():
     )
     with pytest.raises(ValueError, match="crossing boundaries"):
         m2m_to_chunks(m2m, rank=0, source_tensor=torch.zeros(3, 4), global_shape=(10, 4))
-    # At the agent it is a rejected registration, which the agent survives, not a crash.
-    with pytest.raises(agent_module._InvalidRegistrationError, match="crossing boundaries"):
-        agent_module._chunks(m2m, rank=0, source_tensor=torch.zeros(3, 4), global_shape=(10, 4))
+    # At the agent it is recorded, not raised: _agree_on_registration rejects it on every rank at once.
+    errors = []
+    assert agent_module._chunks(m2m, errors, "t0", rank=0, source_tensor=torch.zeros(3, 4), global_shape=(10, 4)) == []
+    assert len(errors) == 1 and "crossing boundaries" in errors[0]
 
 
 def _global_shapes(rank, world):
@@ -104,10 +107,28 @@ def _global_shapes(rank, world):
 
 
 def test_uneven_split_without_part_index_is_refused_not_guessed():
-    os.environ["MASTER_ADDR"] = "localhost"
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.bind(("", 0))
-        os.environ["MASTER_PORT"] = str(s.getsockname()[1])
-    torch.multiprocessing.spawn(_global_shapes, args=(4,), nprocs=4, join=True)
+    _spawn(_global_shapes, 4)
     with pytest.raises(agent_module._InvalidRegistrationError, match="nested or strided"):
         agent_module._chunk_global_shape("t", None, True, (3, 8), False)
+
+
+def _nested_source(rank, world):
+    # Codex's case: a nested split on dim 0 has no part index, and only the target cuts dim 1 (3 columns
+    # into 2, 1). The source does not cut dim 1 at all, so it needs no index to slice it.
+    _transfer(rank, world, (2, 2), [Shard(0), Shard(0)], (2,), [Shard(1)], shapes=[(8, 3), (8, 4)])
+
+
+def test_dim_the_side_does_not_cut_needs_no_part_index():
+    _spawn(_nested_source, 6)
+
+
+def _one_rank_fails(rank, world):
+    dist.init_process_group("gloo", rank=rank, world_size=world)
+    with pytest.raises(agent_module._InvalidRegistrationError, match="rank 0 cannot slice"):
+        agent_module._agree_on_registration(["rank 0 cannot slice"] if rank == 0 else [], dist.group.WORLD)
+    agent_module._agree_on_registration([], dist.group.WORLD)  # nothing recorded: every rank proceeds
+    dist.destroy_process_group()
+
+
+def test_one_ranks_slicing_failure_rejects_the_registration_on_all_ranks():
+    _spawn(_one_rank_fails, 4)

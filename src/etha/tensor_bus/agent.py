@@ -126,16 +126,30 @@ def _chunk_global_shape(
     return None
 
 
-def _chunks(m2m, **kwargs) -> list[Chunk]:
-    """``m2m_to_chunks``, reporting a split it cannot slice as a rejected registration.
+def _chunks(m2m, errors: list[str], where: str, **kwargs) -> list[Chunk]:
+    """``m2m_to_chunks``, recording a split this rank cannot slice in ``errors`` instead of raising.
 
-    Both sides decide from the same exchanged facts, so they reject together; a
-    plain ``ValueError`` would instead stop the agent and every other batch on it.
+    Whether a rank can slice depends on its own part, so one rank can fail where its peers
+    succeed. Raising there alone would leave the peers waiting in the next exchange or
+    publishing a batch that never completes; ``_agree_on_registration`` rejects it on all of
+    them at once. A plain ``ValueError`` would also stop the agent and every batch on it.
     """
     try:
         return m2m_to_chunks(m2m, **kwargs)
     except ValueError as e:
-        raise _InvalidRegistrationError(str(e)) from e
+        errors.append(f"{where}: {e}")
+        return []
+
+
+def _agree_on_registration(errors: list[str], group: dist.ProcessGroup) -> None:
+    """Reject the registration on every rank of ``group`` if any of them recorded a failure."""
+    gathered: list = [None] * dist.get_world_size(group)
+    dist.all_gather_object(gathered, errors, group=group)
+    failed = sorted({e for rank_errors in gathered for e in rank_errors})
+    if failed:
+        raise _InvalidRegistrationError(
+            "; ".join(failed[:3]) + (f" (+{len(failed) - 3} more)" if len(failed) > 3 else "")
+        )
 
 
 def _create_partial_groups(
@@ -1388,6 +1402,7 @@ class TensorBusAgent:
                 else [tuple(t.shape) for t in tensors]
             )
 
+            slicing_errors: list[str] = []
             for i, tensor in enumerate(tensors):
                 batch_state.pair_tensors[pair_name].append(tensor)
                 uneven = _is_uneven(global_shapes[i], local_shards)
@@ -1437,6 +1452,8 @@ class TensorBusAgent:
                     if pair_state.m2m_send is not None:
                         send_chunks = _chunks(
                             pair_state.m2m_send,
+                            slicing_errors,
+                            f"Batch {batch_id}: pair '{pair_name}' tensor {i}",
                             rank=self.rank,
                             source_tensor=tensor,
                             target_tensor=None,
@@ -1449,6 +1466,8 @@ class TensorBusAgent:
                     if pair_state.m2m_recv is not None:
                         recv_chunks = _chunks(
                             pair_state.m2m_recv,
+                            slicing_errors,
+                            f"Batch {batch_id}: pair '{pair_name}' tensor {i}",
                             rank=self.rank,
                             source_tensor=None,
                             target_tensor=tensor,
@@ -1456,6 +1475,7 @@ class TensorBusAgent:
                             global_shape=global_shape,
                         )
                         pair_recv_chunks.extend(recv_chunks)
+            _agree_on_registration(slicing_errors, pair_state.pair_group)
 
             # Accumulate to flattened lists
             all_send_chunks.extend(pair_send_chunks)
@@ -1612,6 +1632,7 @@ class TensorBusAgent:
         for pair_name in sorted(batch_state.pair_names):
             pair = self.pairs[pair_name]
             role_shapes = self._dual_role_shapes(batch_state, pair_name, pair)
+            slicing_errors: list[str] = []
             for src_role in sorted(pair.m2m_by_source_role):
                 dst_roles = [name for name in pair.m2m_by_source_role if name != src_role]
                 if not dst_roles:
@@ -1653,6 +1674,8 @@ class TensorBusAgent:
                     chunks.extend(
                         _chunks(
                             m2m,
+                            slicing_errors,
+                            f"Batch {batch_id}: pair '{pair_name}' tensor {i}",
                             rank=self.rank,
                             source_tensor=src_tensors[i],
                             target_tensor=dst_tensors[i],
@@ -1665,6 +1688,7 @@ class TensorBusAgent:
                     f"Agent {self.rank}: Batch {batch_id}: pair '{pair_name}' direction "
                     f"{src_role}->{dst_role}: {len(chunks)} chunks so far"
                 )
+            _agree_on_registration(slicing_errors, pair.pair_group)
 
         for direction in sorted(chunks_by_direction):
             chunks = chunks_by_direction[direction]

@@ -102,6 +102,7 @@ def test_agent_validates_layout_and_prewarms_before_chunks(monkeypatch):
         values[0] = (torch.float32, (1,), False)
 
     monkeypatch.setattr(agent_module.dist, "all_gather_object", gather_same)
+    monkeypatch.setattr(agent_module.dist, "get_world_size", lambda *_args, **_kwargs: agent.world_size)
     monkeypatch.setattr(
         agent_module, "prewarm_broadcast_groups", lambda values: events.append(("prewarm", tuple(values)))
     )
